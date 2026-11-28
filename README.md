@@ -1,0 +1,106 @@
+# OpenCreator Extrusion Compensation
+
+Version 0.1.0 targets Creator 5 Pro with OpenCreator/Kalico running on the tunnel SBC. It measures forward filament delivery through the stock `fm_ex0`–`fm_ex3` wheels during hot, E-only extrusions. Each count is a delivered electrical state transition. The wheel measures filament travel upstream of the nozzle. The sweep publishes observations and leaves flow, rotation distance, pressure advance, and heater targets as configured.
+
+## Plugin layout
+
+| Path | Role |
+| --- | --- |
+| `opencreator-plugin.json` | Root manifest for the `extrusion-compensation` plugin on a Creator 5 Pro SBC install. |
+| `klippy/oc_encoder_flow.py` | Klippy module that registers the G-code commands and exposes the `oc_encoder_flow` status object. |
+| `config/extrusion-compensation.cfg` | Klipper config containing `[oc_encoder_flow]`, which loads the module. |
+
+`oc-plugin` links the module under `klippy/plugins/` on Kalico and includes the config as `plugins/extrusion-compensation.cfg` alongside `printer.cfg`. Moonraker queries the Klipper status object through its existing printer object API.
+
+## Install on the Orange Pi
+
+Run `oc-plugin` **on the Orange Pi** as the user who runs Klipper. If the command is absent, use the official manager from `opencreator-fs`.
+
+```bash
+git clone --depth 1 https://github.com/FlashForge-C5-Modding-Group/opencreator-fs.git \
+  "$HOME/opencreator-fs-plugin-manager"
+oc-plugin() {
+  python3 "$HOME/opencreator-fs-plugin-manager/fs/usr/data/opencreator/plugin-manager/oc_plugin.py" "$@"
+}
+```
+
+The manager defaults to `~/klipper` and `~/printer_data/config`. For a custom installation, get the actual `klipper_path` and `config_file` using `curl -fsS http://127.0.0.1:7125/printer/info`, then set `OC_KLIPPER_DIR` and `OC_CONFIG_DIR` to the checkout and the active config's parent directory.
+
+If the development build is already installed under the old ID, run `oc-plugin remove encoder-flow --no-restart` before installing this one. Both builds load the same Klippy module.
+
+For a local install, copy the checkout or unzip the package on the Pi. With the printer idle, change into the folder containing `opencreator-plugin.json` and run the following commands.
+
+```bash
+oc-plugin install "$PWD" --no-restart
+oc-plugin list
+```
+
+For an updateable install, use the Git URL instead of the local-folder command. Substitute your repository URL and branch name.
+
+```bash
+repo_url='https://github.com/OWNER/REPO.git'
+oc-plugin install "$repo_url" --ref main --no-restart
+oc-plugin list
+```
+
+Run `RESTART` in Fluidd or Mainsail and then `OC_FLOW_WHEELS`. Check all four values at rest and before/after moving filament through one wheel. Settled counts should hold at rest and increase on the corresponding tool. The earlier `OC_WHEEL_COUNTS` diagnostic can coexist with the plugin.
+
+After a Git install, restart Moonraker while idle to load the generated `oc-plugin-extrusion-compensation` entry in Fluidd or Mainsail's update manager.
+
+## Try a rate sweep
+
+1. Home XYZ, mount the requested tool through OpenCreator, load filament, and heat it to the material's normal extrusion temperature. Verify filament can purge normally. The sweep requires a stable hotend and verifies the current nozzle Z calibration. If it reports that automatic nozzle Z is missing, use your normal OpenCreator preparation procedure or `C5_AUTO_NOZZLE_Z T=0 HOTEND=220 BED=0 FIRST_LAYER_HEIGHT=0.20` with the actual tool, material and bed settings.
+2. Run a single short trial from the Fluidd console while attending the printer. It uses OpenCreator's purge-bucket route and then performs forward E-only moves. Verify the bucket is clear and watch the first purge.
+
+   ```gcode
+   OC_FLOW_SWEEP TOOL=0 RATES=2 LENGTH=30 REPEATS=1
+   ```
+
+3. Run the rates you want to compare, starting within the known operating range of that filament and nozzle. `RATES` is in **filament mm/s**. With 1.75 mm filament, `2,4,6` corresponds to nominal `4.81,9.62,14.43 mm³/s`.
+
+   ```gcode
+   OC_FLOW_SWEEP TOOL=0 RATES=2,4,6 LENGTH=30 REPEATS=2
+   ```
+
+   This sweeps `2,4,6,2,6,4,2`, using 215 mm of commanded filament including the 5 mm prime. The lowest rate acts as the reference. The console shows the median and count range per rate and the percentage of the median slow-reference delivery. Test moves run to completion before normal queued G-code resumes. The carriage stays at the bucket afterward. Use the normal printer controls for cooldown and docking.
+
+| Parameter | Meaning |
+| --- | --- |
+| `TOOL` | Required, 0–3. The physical tool and active logical extruder must match. |
+| `RATES` | Required, 1–8 distinct comma-separated filament feed rates. One rate runs a standalone measurement. |
+| `LENGTH` | Commanded filament millimeters per trial. Defaults to 40. Longer trials improve count resolution and consume more material. |
+| `REPEATS` | Number of passes through the requested rates, 1–5. Defaults to 2. Multi-rate sweeps add one extra slow reference trial. |
+| `PRIME` | Forward filament millimeters before counting, at the slowest rate. Defaults to 5. Set `0` when measuring an external filament mark. |
+| `MM_PER_COUNT` | Optional independently measured scale for this wheel, in millimeters per transition. |
+
+The plugin rejects printing and paused states, checks the physical tool through OpenCreator, and checks the hotend and available tool-start sensor. It rejects rates above the active extruder's E-only velocity limit and lengths that exceed its E-only distance limit. It waits for motion and delayed counter delivery, then stops on no usable counts, a counter changing at rest, or movement on another wheel. Travel and testing use 100% `M220` and `M221` with the original values restored afterward.
+
+## Inspect or export results
+
+Run on the Orange Pi. Use separate output filenames for each material, temperature, or tool that you want to retain.
+
+```bash
+curl -fsS 'http://127.0.0.1:7125/printer/objects/query?oc_encoder_flow' \
+  > t0-extrusion-compensation.json
+```
+
+The `oc_encoder_flow` object exposes live `transitions` for all four wheels and `last_sweep`, including its state, per-trial counts, temperatures, per-wheel deltas, and per-rate summaries. A failed sweep retains the trials collected before the error. The next accepted sweep replaces the previous in-memory result, and a Klipper restart clears it. Moonraker clients can subscribe to the same object with `printer.objects.subscribe`.
+
+Use the spread of the slow trials to check repeatability. Compare it with the change at faster rates and the size of one count (`one_count_percent`). For example, a spread of two counts at a 30-count reference makes a one-count difference inconclusive. The stock firmware samples these inputs at 2 ms and requires two consecutive matching samples for a change. Wheel contact, switch behavior, and lost transitions can each bias results at speed. Validate any apparent roll-off with independent filament marks at the slow and suspect fast rates.
+
+For an absolute scale, prime first, mark the filament against an accessible fixed reference on the feed path, and run a standalone slow trial with `REPEATS=1 PRIME=0`. Measure actual forward travel with a ruler. Divide the measured length by the trial count and repeat to check consistency. Pass that tool's result as `MM_PER_COUNT` on future sweeps. A change in wheel travel establishes a change in upstream feed. Validate deposited or extruded mass separately before using it to change a slicer flow multiplier.
+
+## Iterate and roll back
+
+For a local-folder install, use `oc-plugin remove extrusion-compensation --no-restart`, reinstall the edited folder, then `RESTART` once. For a Git install, publish changes to the installed branch, run `oc-plugin update extrusion-compensation --no-restart` on the Pi, then run `RESTART` while idle. A committed source checkout on the Pi can serve as the Git origin via `file:///absolute/path/to/checkout`.
+
+After updating from Fluidd or Mainsail, run `oc-plugin sync` on the Pi and issue `RESTART` while idle to load the synced files. To roll back, remove the installed version and reinstall with `--ref` set to an earlier tag.
+
+Disable with `oc-plugin disable extrusion-compensation --no-restart` and `RESTART`. Use `enable` to restore it or `remove` to uninstall it.
+
+## Upstream references
+
+- [OpenCreator plugin format, linking, and SBC deployment](https://opencreatorcfw.github.io/plugins/)
+- [Kalico wheel host counter](https://github.com/FlashForge-C5-Modding-Group/kalico/blob/4528fc13d1b8ebb85a2f7d086a7d75b273ed0384/klippy/extras/filament_motion_sensor.py), [button polling](https://github.com/FlashForge-C5-Modding-Group/kalico/blob/4528fc13d1b8ebb85a2f7d086a7d75b273ed0384/klippy/extras/buttons.py), and [MCU debounce](https://github.com/FlashForge-C5-Modding-Group/kalico/blob/4528fc13d1b8ebb85a2f7d086a7d75b273ed0384/src/buttons.c)
+- [Creator 5 toolchanger, purge bucket, and wheel-based rotation calibration](https://github.com/FlashForge-C5-Modding-Group/kalico/blob/4528fc13d1b8ebb85a2f7d086a7d75b273ed0384/klippy/extras/creator5_toolchanger.py)
+- [Tunnel stock wheel configuration](https://github.com/FlashForge-C5-Modding-Group/opencreator-tunnel/blob/9b61bd7d0914d6cab04301f968aec13ef8b46879/pi/config/printer.filament.cfg)
