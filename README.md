@@ -111,9 +111,15 @@ For an absolute scale, prime first, mark the filament against an accessible fixe
 
 ## Iterate and roll back
 
-For a local-folder install, use `oc-plugin remove extrusion-compensation --no-restart`, reinstall the edited folder, then `RESTART` once. For a Git install, publish changes to the installed branch, run `oc-plugin update extrusion-compensation --no-restart` on the Pi, then run `RESTART` while idle. A committed source checkout on the Pi can serve as the Git origin via `file:///absolute/path/to/checkout`.
+For a local-folder install, use `oc-plugin remove extrusion-compensation --no-restart` and reinstall the edited folder. For a Git install tracking a branch, publish changes to that branch and run `oc-plugin update extrusion-compensation --no-restart` on the Pi. A committed source checkout on the Pi can serve as the Git origin via `file:///absolute/path/to/checkout`.
 
-After updating from Fluidd or Mainsail, run `oc-plugin sync` on the Pi and issue `RESTART` while idle to load the synced files. To roll back, remove the installed version and reinstall with `--ref` set to an earlier tag.
+After updating from Fluidd or Mainsail, run `oc-plugin sync` on the Pi. When the plugin's Python code changes, restart the **Klipper service** while the printer is idle. The console `RESTART` command can keep the previous Python module in memory. From the Pi, run:
+
+```bash
+curl -fsS -X POST 'http://127.0.0.1:7125/machine/services/restart?service=klipper'
+```
+
+Wait for Klipper to report ready before opening the guide. To roll back, reinstall with `--ref` set to an earlier tag and restart the service.
 
 Disable with `oc-plugin disable extrusion-compensation --no-restart` and `RESTART`. Use `enable` to restore it or `remove` to uninstall it.
 
