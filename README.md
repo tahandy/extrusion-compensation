@@ -1,6 +1,6 @@
 # OpenCreator Extrusion Compensation
 
-Version 0.1.0 targets Creator 5 Pro with OpenCreator/Kalico running on the tunnel SBC. It measures forward filament delivery through the stock `fm_ex0`–`fm_ex3` wheels during hot, E-only extrusions. Each count is a delivered electrical state transition. The wheel measures filament travel upstream of the nozzle. The sweep publishes observations and leaves flow, rotation distance, pressure advance, and heater targets as configured.
+Version 0.3.1 targets Creator 5 Pro with OpenCreator/Kalico running on the tunnel SBC. It measures forward filament delivery through the stock `fm_ex0`–`fm_ex3` wheels during hot, E-only extrusions. Each count is a delivered electrical state transition. The wheel measures filament travel upstream of the nozzle. The sweep publishes observations and leaves flow, rotation distance, pressure advance, and heater targets as configured.
 
 ## Plugin layout
 
@@ -9,6 +9,7 @@ Version 0.1.0 targets Creator 5 Pro with OpenCreator/Kalico running on the tunne
 | `opencreator-plugin.json` | Root manifest for the `extrusion-compensation` plugin on a Creator 5 Pro SBC install. |
 | `klippy/oc_encoder_flow.py` | Klippy module that registers the G-code commands and exposes the `oc_encoder_flow` status object. |
 | `config/extrusion-compensation.cfg` | Klipper config containing `[oc_encoder_flow]`, which loads the module. |
+| `grumpyscreen/extrusion-check.cfg` | Launcher entry for the printer's touchscreen configuration. |
 
 `oc-plugin` links the module under `klippy/plugins/` on Kalico and includes the config as `plugins/extrusion-compensation.cfg` alongside `printer.cfg`. Moonraker queries the Klipper status object through its existing printer object API.
 
@@ -46,6 +47,20 @@ oc-plugin list
 Run `RESTART` in Fluidd or Mainsail and then `OC_FLOW_WHEELS`. Check all four values at rest and before/after moving filament through one wheel. Settled counts should hold at rest and increase on the corresponding tool. The earlier `OC_WHEEL_COUNTS` diagnostic can coexist with the plugin.
 
 After a Git install, restart Moonraker while idle to load the generated `oc-plugin-extrusion-compensation` entry in Fluidd or Mainsail's update manager.
+
+## Guided extrusion check
+
+After installing this version and restarting Klipper, open **Macros → EXTRUSION_CHECK** in Fluidd (1.27 or later) or Mainsail (2.9 or later). The same command works in their consoles. Opening the guide or choosing a tool only displays instructions and checks readiness.
+
+For **GrumpyScreen**, add the two lines from [the launcher file](grumpyscreen/extrusion-check.cfg) to the active GrumpyScreen configuration on the **printer** and restart GrumpyScreen. Open **Macros → Extrusion check**. On a tunneled install, point the screen at the SBC's Moonraker. OpenCreator lists the possible touchscreen config locations in its [SBC guide](https://opencreatorcfw.github.io/rpi-klipper/#change-grumpyscreen-to-tunneled-ip).
+
+1. Home XYZ, mount and load the tool, and heat it to the normal material temperature. Select T0–T3. If a check fails, the dialog shows the reason. Tap **Back to controls** if you need the heater or tool controls. Reopen **EXTRUSION_CHECK** and tap **Check again**.
+2. Each new check starts at **30 mm per trial**. Use the **±1 mm** and **±10 mm** buttons to change it. The screen shows the whole-mm range allowed by the active tool's motion limits and starts at the nearest allowed length if 30 mm falls outside that range. Clear the bucket, tap **Run baseline trial**, and watch the 5 mm prime and slow extrusion. **Poor purge** takes you back to preparation.
+3. Review the target flows in **mm³/s** and total filament length before tapping **Yes - run rate sweep**. The default order is **1 → 5 → 10 → 15 → 1 → 15 → 10 → 5 → 1 mm³/s**. With the 5 mm prime, these nine trials consume 275 mm at 30 mm per trial or 365 mm at 40 mm per trial. The results show median counts, count ranges, and percentages of the median 1 mm³/s reference. The carriage stays at the purge bucket.
+4. Optionally tap **Verify with filament marks**. Both trials use your selected length. Place each fresh mark 30 mm farther upstream than the commanded travel (70 mm from the reference for a 40 mm trial), then tap **Mark ready - run trial**. Measure the remaining gap, adjust the displayed number, and save it. The guide compares the slow rate with the first faster rate whose two counts are both at least two transitions below the lowest slow count. If none qualify, it offers the fastest rate for comparison. The result shows the measured travel at both target flows.
+5. Tap **Finish**, then use the normal printer controls for cooldown and docking. Reopening a dismissed dialog redisplays the current step. Finishing ends the guide for all connected screens.
+
+The guide uses **1 mm³/s** as its default reference and compares **5, 10, and 15 mm³/s** against it. It converts each volumetric target to a filament speed using the active tool's configured filament cross-sectional area. For 1.75 mm filament, a 30 mm reference trial takes about 72 seconds of extrusion. To customize the targets, set `guide_flow_rates_mm3_s` in the existing `[oc_encoder_flow]` section and restart Klipper. Alternatively, `guide_rates` accepts filament mm/s. Either option overrides the defaults. Supply two to eight distinct rates and the guide uses the slowest as its reference.
 
 ## Try a rate sweep
 
@@ -85,6 +100,8 @@ curl -fsS 'http://127.0.0.1:7125/printer/objects/query?oc_encoder_flow' \
 ```
 
 The `oc_encoder_flow` object exposes live `transitions` for all four wheels and `last_sweep`, including its state, per-trial counts, temperatures, per-wheel deltas, and per-rate summaries. A failed sweep retains the trials collected before the error. The next accepted sweep replaces the previous in-memory result, and a Klipper restart clears it. Moonraker clients can subscribe to the same object with `printer.objects.subscribe`.
+
+For a guided check, the same JSON includes `guided_check` with the selected tool, `length_mm` per trial, target temperature, baseline count, completed rate sweep and saved ruler measurements. The full rate sweep remains available there during the two mark trials and after **Finish**. Export before selecting a tool for a new guide or restarting Klipper.
 
 Use the spread of the slow trials to check repeatability. Compare it with the change at faster rates and the size of one count (`one_count_percent`). For example, a spread of two counts at a 30-count reference makes a one-count difference inconclusive. The stock firmware samples these inputs at 2 ms and requires two consecutive matching samples for a change. Wheel contact, switch behavior, and lost transitions can each bias results at speed. Validate any apparent roll-off with independent filament marks at the slow and suspect fast rates.
 
