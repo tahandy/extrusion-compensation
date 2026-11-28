@@ -1,7 +1,7 @@
 {
   "id": "extrusion-compensation",
   "name": "OpenCreator Extrusion Compensation",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Guide an extrusion check and measure stock filament-wheel delivery across feed rates.",
   "requires": {"models": ["Creator5Pro"], "modes": ["sbc"]},
   "klippy_extras": ["klippy/oc_encoder_flow.py"],

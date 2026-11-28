@@ -116,27 +116,40 @@ class EncoderFlow:
     def _run_gcode(self, command):
         self.gcode.run_script_from_command(command)
 
-    def _ready_hotend(self, gcmd, tool):
+    def check_idle(self, gcmd):
         message, state = self.printer.get_state_message()
         if state != "ready":
             raise gcmd.error("Printer is not ready: %s" % message)
+        if self.print_active():
+            raise gcmd.error("Finish or cancel the print before running an encoder sweep")
+
+    def print_active(self):
         now = self.reactor.monotonic()
         print_state = self.printer.lookup_object("print_stats").get_status(now)["state"]
         paused = self.printer.lookup_object("pause_resume").get_status(now)["is_paused"]
         sd_active = self.printer.lookup_object("virtual_sdcard").is_active()
-        if print_state in ("printing", "paused") or paused or sd_active:
-            raise gcmd.error("Finish or cancel the print before running an encoder sweep")
+        return print_state in ("printing", "paused") or paused or sd_active
+
+    def check_filament(self, gcmd, tool):
+        afc_tool = self.printer.lookup_object("AFC_extruder extruder%d" % tool, None)
+        if afc_tool is None:
+            return {}
+        status = afc_tool.get_status(self.reactor.monotonic())
+        if not status.get("tool_start_status"):
+            raise gcmd.error("Load filament in T%d. Its AFC tool-start sensor is empty." % tool)
+        return status
+
+    def _ready_hotend(self, gcmd, tool):
+        self.check_idle(gcmd)
         self._run_gcode("C5_CHECK_LOAD_TOOL T=%d" % tool)
         extruder = self.printer.lookup_object("toolhead").get_extruder()
-        status = extruder.get_status(now)
+        status = extruder.get_status(self.reactor.monotonic())
         if not status["can_extrude"] or status["target"] <= 0:
             raise gcmd.error("Preheat the loaded T%d hotend to its material temperature" % tool)
         if abs(status["temperature"] - status["target"]) > TEMPERATURE_TOLERANCE:
             raise gcmd.error("Wait for T%d to stabilize within %.0f C of its target"
                              % (tool, TEMPERATURE_TOLERANCE))
-        afc_tool = self.printer.lookup_object("AFC_extruder extruder%d" % tool, None)
-        if afc_tool is not None and not afc_tool.get_status(now).get("tool_start_status"):
-            raise gcmd.error("T%d filament is absent at the AFC tool-start sensor" % tool)
+        self.check_filament(gcmd, tool)
         return extruder, status
 
     def _settle(self):
@@ -191,7 +204,7 @@ class EncoderFlow:
             raise gcmd.error("LENGTH, PRIME and MM_PER_COUNT must be finite")
         self.run_sweep(gcmd, tool, rates, length, repeats, prime, scale)
 
-    def check_tool(self, gcmd, tool):
+    def check_hardware(self, gcmd, tool):
         if self._counts()[tool] is None:
             raise gcmd.error("T%d wheel counter unavailable; run OC_FLOW_WHEELS" % tool)
         commands = self.gcode.get_status(self.reactor.monotonic())["commands"]
@@ -200,6 +213,10 @@ class EncoderFlow:
         toolchanger = self.printer.lookup_object("creator5_toolchanger")
         if getattr(toolchanger, "rotation_pending", None) is not None:
             raise gcmd.error("Finish the OpenCreator extruder rotation calibration first")
+        return toolchanger
+
+    def check_tool(self, gcmd, tool):
+        self.check_hardware(gcmd, tool)
         extruder, hotend = self._ready_hotend(gcmd, tool)
         self._run_gcode("C5_VERIFY_NOZZLE_Z")
         return extruder, hotend
@@ -313,6 +330,7 @@ class ExtrusionGuide:
         self.page = None
         self.token = None
         self.result = None
+        self.heater_change = None
         flow.gcode.register_command("_OC_FLOW_GUIDE", self.open)
         flow.gcode.register_command("_OC_FLOW_CHOICE", self.choose)
 
@@ -340,8 +358,7 @@ class ExtrusionGuide:
             self._display()
             return
         self._show("Select tool", [
-            "Home XYZ, mount the tool, load filament and heat it to its normal temperature.",
-            "Choose the mounted tool to check readiness.",
+            "Choose a loaded tool. The guide checks its setup before offering any motion.",
         ], [("T%d" % tool, partial(self._select, tool=tool)) for tool in range(TOOL_COUNT)])
 
     def choose(self, gcmd):
@@ -358,13 +375,15 @@ class ExtrusionGuide:
         self.flow.gcode.respond_raw("// action:prompt_end")
         if index == len(buttons):
             self.page = None
+            self._restore_heat()
             return
         try:
             buttons[index][1](gcmd)
         except self.flow.printer.command_error as exc:
+            self._restore_heat()
             if self.result["rate_sweep"] is None:
                 instruction = "Correct the issue and recheck before starting a new baseline trial."
-                retry = self._prepare
+                retry = self._review_setup
             else:
                 instruction = "Correct the issue and restore the sweep target of %g C." % self.result["target_c"]
                 retry = self._check_mark_setup
@@ -374,6 +393,7 @@ class ExtrusionGuide:
             ], [("Check again", retry), ("Back to controls", self._hide)])
         except Exception:
             self.page = None
+            self._restore_heat()
             raise
 
     def _hide(self, gcmd):
@@ -383,7 +403,139 @@ class ExtrusionGuide:
 
     def _select(self, gcmd, tool):
         self.result = {"tool": tool, "length_mm": 30, "rate_sweep": None, "filament_marks": []}
+        self._review_setup(gcmd)
+
+    def _setup_state(self, gcmd):
+        tool = self.result["tool"]
+        self.flow.check_idle(gcmd)
+        if self.flow.run is not None and self.flow.run["state"] == "running":
+            raise gcmd.error("Wait for the current encoder sweep to finish")
+        changer = self.flow.check_hardware(gcmd, tool)
+        now = self.flow.reactor.monotonic()
+        status = changer.get_status(now)
+        if status["busy"] or status["sensor_error"]:
+            raise gcmd.error(status["sensor_error"] or "Wait for the toolchanger to finish moving")
+        head = self.flow.printer.lookup_object("toolhead").get_status(now)
+        heater_name = "extruder" if tool == 0 else "extruder%d" % tool
+        extruder = self.flow.printer.lookup_object(heater_name)
+        hotend = extruder.get_status(now)
+        filament = self.flow.check_filament(gcmd, tool)
+        # Use the selected head's target or its AFC material setting. A cold
+        # head with unknown material needs an operator-supplied target.
+        heater = extruder.get_heater()
+        minimum = max(150., heater.min_extrude_temp)
+        target = hotend["target"]
+        if target < minimum:
+            # OpenCreator uses 150..320 C for AFC material load presets.
+            target = filament.get("load_temp")
+            if not isinstance(target, (int, float)) or target > 320.:
+                target = 0.
+        if not minimum <= target <= heater.max_temp:
+            raise gcmd.error("Set T%d to its material's extrusion temperature, then check again." % tool)
+        return {
+            "name": heater_name, "target": target, "original": hotend["target"],
+            "hot": hotend["can_extrude"] and abs(hotend["temperature"] - target) <= TEMPERATURE_TOLERANCE,
+            "homed": all(axis in head["homed_axes"] for axis in "xyz"),
+            "mounted": status["active_tool"] == tool and head["extruder"] == heater_name,
+            "has_z": changer.print_z_baseline[tool] is not None,
+        }
+
+    def _review_setup(self, gcmd):
+        state = self._setup_state(gcmd)
+        if state["homed"] and state["mounted"] and state["has_z"]:
+            # A changed, previously applied offset is a fault. Let OpenCreator
+            # report it instead of overwriting it during automatic preparation.
+            if state["hot"] and state["original"] == state["target"]:
+                self._prepare(gcmd)
+                return
+            self.flow._run_gcode("C5_VERIFY_NOZZLE_Z")
+        tool = self.result["tool"]
+        commands = self.flow.gcode.get_status(self.flow.reactor.monotonic())["commands"]
+        required = ["C5_AUTO_NOZZLE_Z", "C5_HOME_FOR_PRINT", "AFC_SELECT_TOOL", "SET_HEATER_TEMPERATURE"]
+        missing = [name for name in required if name not in commands]
+        if missing:
+            raise gcmd.error("Automatic setup requires " + ", ".join(missing))
+        steps = []
+        if not state["homed"]:
+            steps.append("Home XYZ using OpenCreator's head recovery sequence.")
+        if not state["mounted"] or not state["homed"]:
+            steps.append("Pick up T%d using the toolchanger's bed clearance." % tool)
+        steps.extend([
+            "Park at the purge bucket, check nozzle Z and bring T%d to %g C." % (tool, state["target"]),
+            "Confirm the material temperature. Fit an empty build plate and clear the docks and bucket.",
+        ])
+        self._show("Prepare T%d" % tool, steps, [
+            ("Prepare T%d at %g C" % (tool, state["target"]), partial(self._prepare_machine, reviewed=state)),
+            ("Back to controls", self._hide),
+        ])
+
+    def _prepare_machine(self, gcmd, reviewed):
+        tool = self.result["tool"]
+        state = self._setup_state(gcmd)
+        if any(state[key] != reviewed[key] for key in ("target", "original", "homed", "mounted", "has_z")):
+            self._review_setup(gcmd)
+            return
+        self._show("Preparing T%d" % tool, ["Wait for tool setup and temperature to settle."], finish=False)
+        run = self.flow._run_gcode
+        if not state["homed"]:
+            run("C5_HOME_FOR_PRINT")
+            run("M400")
+            state = self._setup_state(gcmd)
+            if not state["homed"]:
+                raise gcmd.error("OpenCreator did not confirm XYZ homing")
+            if state["target"] != reviewed["target"] or state["original"] != reviewed["original"]:
+                raise gcmd.error("The nozzle target changed during homing. Review it and check again.")
+        if not state["mounted"]:
+            run("AFC_SELECT_TOOL TOOL=" + state["name"])
+            run("M400")
+        run("C5_CHECK_LOAD_TOOL T=%d" % tool)
+        self.flow.check_idle(gcmd)
+        self.flow.check_filament(gcmd, tool)
+        changer = self.flow.printer.lookup_object("creator5_toolchanger")
+        has_z = changer.print_z_baseline[tool] is not None
+        if has_z:
+            run("C5_VERIFY_NOZZLE_Z")
+        # The native route establishes safe machine Z before any XY travel.
+        # C5_LOWER_BED is the print-end parking move, not toolchange clearance.
+        run("C5_MOVE_TO_PURGE_BUCKET")
+        run("M400")
+        target = reviewed["target"]
+        now = self.flow.reactor.monotonic()
+        extruder = self.flow.printer.lookup_object(state["name"])
+        actual = extruder.get_status(now)["target"]
+        if actual != reviewed["original"]:
+            raise gcmd.error("The nozzle target changed during preparation. Review it and check again.")
+        if not has_z or reviewed["original"] != target:
+            bed = self.flow.printer.lookup_object("heater_bed").get_status(now)["target"]
+            run("C5_AUTO_NOZZLE_Z T=%d HOTEND=%g BED=%g FIRST_LAYER_HEIGHT=0.20" % (tool, target, bed))
+        run("C5_VERIFY_NOZZLE_Z")
+        self.flow.check_idle(gcmd)
+        if extruder.get_status(self.flow.reactor.monotonic())["target"] != actual:
+            raise gcmd.error("The nozzle target changed during preparation. Review it and check again.")
+        if actual != target:
+            self.heater_change = (state["name"], actual, target)
+            run("SET_HEATER_TEMPERATURE HEATER=%s TARGET=%g" % (state["name"], target))
+
+        def waiting_for_heat(eventtime):
+            self.flow.check_idle(gcmd)
+            hotend = extruder.get_status(eventtime)
+            if hotend["target"] != target:
+                raise gcmd.error("Nozzle target changed during the temperature wait")
+            return abs(hotend["temperature"] - target) > TEMPERATURE_TOLERANCE
+
+        self.flow.printer.wait_while(waiting_for_heat)
         self._prepare(gcmd)
+
+    def _restore_heat(self):
+        if self.heater_change is None:
+            return
+        name, previous, applied = self.heater_change
+        self.heater_change = None
+        if self.flow.printer.get_state_message()[1] == "ready" and not self.flow.print_active():
+            now = self.flow.reactor.monotonic()
+            extruder = self.flow.printer.lookup_object(name)
+            if extruder.get_status(now)["target"] == applied:
+                self.flow._run_gcode("SET_HEATER_TEMPERATURE HEATER=%s TARGET=%g" % (name, previous))
 
     @property
     def length(self):
@@ -444,7 +596,7 @@ class ExtrusionGuide:
     def _poor_purge(self, gcmd):
         self._show("Inspect feed path", [
             "Check the loaded filament, nozzle and material temperature, then repeat the baseline trial.",
-        ], [("Check again", self._prepare), ("Back to controls", self._hide)])
+        ], [("Check again", self._review_setup), ("Back to controls", self._hide)])
 
     def _sweep(self, gcmd):
         run = self._run(gcmd, self.rates, self.repeats, self.prime)

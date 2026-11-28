@@ -40,9 +40,17 @@ class GuideTest(unittest.TestCase):
         self.commands = {}
         self.messages = []
         self.moves = []
+        self.scripts = []
         self.wheels = [SimpleNamespace(pulse_count=0) for _ in range(4)]
         self.tool = 2
         self.active_print = False
+        self.homed_axes = "xyz"
+        self.sensor_error = None
+        self.pickup_ok = True
+        self.afc = {"tool_start_status": True, "load_temp": 215.}
+        self.changer = Mock(rotation_pending=None, print_z_baseline=[1.] * 4)
+        self.changer.get_status.side_effect = lambda now: {
+            "active_tool": self.tool, "busy": False, "sensor_error": self.sensor_error}
         self.block_nozzle_z = False
         self.count_loss = {240: 3, 360: 4}
         self.hotend = {"temperature": 220., "target": 220., "can_extrude": True}
@@ -50,13 +58,21 @@ class GuideTest(unittest.TestCase):
         self.gcode.register_command.side_effect = lambda name, fn, **kwargs: self.commands.update({name: fn})
         self.gcode.respond_raw.side_effect = self.messages.append
         self.gcode.run_script_from_command.side_effect = self.run_script
-        self.gcode.get_status.return_value = {"commands": CREATOR5_COMMANDS}
+        self.gcode.get_status.return_value = {"commands": CREATOR5_COMMANDS + (
+            "C5_AUTO_NOZZLE_Z", "C5_HOME_FOR_PRINT", "AFC_SELECT_TOOL", "SET_HEATER_TEMPERATURE")}
         extruder = Mock(max_e_velocity=15, max_e_accel=500, max_e_dist=50, filament_area=2.5)
         self.extruder = extruder
         extruder.get_status.return_value = self.hotend
+        extruder.get_heater.return_value = SimpleNamespace(min_extrude_temp=150., max_temp=350.)
         head = Mock()
         head.get_extruder.return_value = extruder
-        head.get_status.return_value = {"max_accel": 2000, "minimum_cruise_ratio": .5}
+        head.get_status.side_effect = lambda now: {
+            "max_accel": 2000, "minimum_cruise_ratio": .5, "homed_axes": self.homed_axes,
+            "extruder": "extruder%d" % self.tool if self.tool else "extruder"}
+        bed = Mock()
+        bed.get_status.return_value = {"target": 60.}
+        sensor = Mock()
+        sensor.get_status.return_value = self.afc
         print_stats = Mock()
         print_stats.get_status.side_effect = lambda t: {"state": "printing" if self.active_print else "standby"}
         pause = Mock()
@@ -64,13 +80,17 @@ class GuideTest(unittest.TestCase):
         sd = Mock()
         sd.is_active.return_value = False
         objects = {"gcode": self.gcode, "toolhead": head, "print_stats": print_stats,
-                   "creator5_toolchanger": SimpleNamespace(rotation_pending=None),
+                   "creator5_toolchanger": self.changer, "heater_bed": bed,
                    "pause_resume": pause, "virtual_sdcard": sd}
         for tool, wheel in enumerate(self.wheels):
             objects["filament_motion_sensor fm_ex%d" % tool] = wheel
+            objects["AFC_extruder extruder%d" % tool] = sensor
+            objects["extruder%d" % tool if tool else "extruder"] = extruder
         printer = Mock(command_error=CommandError)
         printer.get_state_message.return_value = ("", "ready")
         printer.get_reactor.return_value.monotonic.return_value = 100.
+        self.printer = printer
+        printer.wait_while.side_effect = self.wait_for_heat
         printer.lookup_object.side_effect = lambda name, *args: objects.get(name, *args)
         config = Mock(error=ValueError)
         config.get_printer.return_value = printer
@@ -84,14 +104,31 @@ class GuideTest(unittest.TestCase):
 
     def run_script(self, script):
         for line in script.splitlines():
-            if line.startswith("C5_CHECK_LOAD_TOOL") and line != "C5_CHECK_LOAD_TOOL T=%d" % self.tool:
+            self.scripts.append(line)
+            if line == "C5_HOME_FOR_PRINT":
+                self.homed_axes = "xyz"
+                self.tool = None
+            if line.startswith("AFC_SELECT_TOOL") and self.pickup_ok:
+                self.tool = int(line.split("=extruder")[1] or 0)
+                self.changer.print_z_baseline[self.tool] = None
+            if line.startswith("C5_CHECK_LOAD_TOOL") and (self.tool is None or line != "C5_CHECK_LOAD_TOOL T=%d" % self.tool):
                 raise CommandError("Attach the requested tool")
-            if line == "C5_VERIFY_NOZZLE_Z" and self.block_nozzle_z:
+            if line.startswith("C5_AUTO_NOZZLE_Z"):
+                self.changer.print_z_baseline[self.tool] = 1.
+            if line == "C5_VERIFY_NOZZLE_Z" and (self.block_nozzle_z or self.changer.print_z_baseline[self.tool] is None):
                 raise CommandError("Apply nozzle Z")
+            if line.startswith("SET_HEATER_TEMPERATURE "):
+                self.hotend["target"] = float(line.split(" TARGET=")[1])
             if line.startswith("G1 E"):
                 length, feed = (float(value) for value in re.fullmatch(r"G1 E([\d.]+) F([\d.]+)", line).groups())
                 self.moves.append((length, feed))
                 self.wheels[self.tool].pulse_count += max(0, round(length) - self.count_loss.get(feed, 0))
+
+    def wait_for_heat(self, waiting):
+        if waiting(100.):
+            self.hotend["temperature"] = self.hotend["target"]
+            self.hotend["can_extrude"] = True
+            self.assertFalse(waiting(110.))
 
     def send(self, line):
         command, *args = line.split()
@@ -286,3 +323,107 @@ class GuideTest(unittest.TestCase):
         self.config.get.side_effect = {"guide_rates": "2,4", "guide_flow_rates_mm3_s": "5,10"}.get
         with self.assertRaisesRegex(ValueError, "Choose one"):
             EncoderFlow(self.config)
+
+    def test_cold_unhomed_setup_uses_stock_sequence_once(self):
+        self.tool = 1
+        self.homed_axes = "xy"
+        self.hotend.update(target=0., temperature=20., can_extrude=False)
+        self.tap("T2")
+        self.assertFalse(self.scripts)
+        start = self.button("Prepare T2 at 215 C")
+        self.send(start)
+        self.send(start)
+        self.assertEqual(self.scripts[:9], [
+            "C5_HOME_FOR_PRINT", "M400", "AFC_SELECT_TOOL TOOL=extruder2", "M400",
+            "C5_CHECK_LOAD_TOOL T=2", "C5_MOVE_TO_PURGE_BUCKET", "M400",
+            "C5_AUTO_NOZZLE_Z T=2 HOTEND=215 BED=60 FIRST_LAYER_HEIGHT=0.20", "C5_VERIFY_NOZZLE_Z",
+        ])
+        self.assertIn("SET_HEATER_TEMPERATURE HEATER=extruder2 TARGET=215", self.scripts)
+        self.assertEqual(self.moves, [])
+        self.button("Run baseline trial")
+        self.tap("Finish")
+        self.assertEqual(self.hotend["target"], 0.)
+
+    def test_prepared_axes_and_tool_skip_homing_and_pickup(self):
+        self.changer.print_z_baseline[2] = None
+        self.tap("T2")
+        self.tap("Prepare T2 at 220 C")
+        self.assertNotIn("C5_HOME_FOR_PRINT", self.scripts)
+        self.assertFalse(any(cmd.startswith("AFC_SELECT_TOOL") for cmd in self.scripts))
+        self.assertIn("C5_AUTO_NOZZLE_Z T=2 HOTEND=220 BED=60 FIRST_LAYER_HEIGHT=0.20", self.scripts)
+        self.tap("Finish")
+        self.assertEqual(self.hotend["target"], 220.)
+
+    def test_setup_stops_for_print_sensor_and_failed_pickup(self):
+        self.tool = 0
+        self.tap("T2")
+        self.active_print = True
+        self.tap("Prepare T2 at 220 C")
+        self.active_print = False
+        self.sensor_error = "Dock sensors conflict"
+        self.tap("Check again")
+        self.assertFalse(self.scripts)
+        self.sensor_error = None
+        self.tap("Check again")
+        self.pickup_ok = False
+        self.tap("Prepare T2 at 220 C")
+        self.assertEqual(self.scripts, ["AFC_SELECT_TOOL TOOL=extruder2", "M400", "C5_CHECK_LOAD_TOOL T=2"])
+        self.button("Check again")
+
+    def test_wait_interruption_restores_only_guides_own_target(self):
+        self.hotend.update(target=0., temperature=20., can_extrude=False)
+        self.tap("T2")
+        self.printer.wait_while.side_effect = CommandError("Command interrupted")
+        self.tap("Prepare T2 at 215 C")
+        self.assertEqual(self.hotend["target"], 0.)
+        self.tap("Check again")
+        self.printer.wait_while.side_effect = self.wait_for_heat
+        self.tap("Prepare T2 at 215 C")
+        self.hotend["target"] = 180.
+        self.tap("Finish")
+        self.assertEqual(self.hotend["target"], 180.)
+
+    def test_setup_requires_filament_and_a_material_target(self):
+        self.afc["tool_start_status"] = False
+        self.tap("T2")
+        self.assertTrue(any("sensor is empty" in msg for msg in self.messages))
+        self.afc.update(tool_start_status=True, load_temp=0.)
+        self.hotend["target"] = 0.
+        self.tap("Check again")
+        self.assertTrue(any("material's extrusion temperature" in msg for msg in self.messages))
+        self.assertFalse(self.scripts)
+
+    def test_changed_plan_requires_new_confirmation_and_keeps_user_target(self):
+        self.homed_axes = ""
+        self.hotend.update(target=100., temperature=100.)
+        self.tap("T2")
+        old = self.button("Prepare T2 at 215 C")
+        self.hotend["target"] = 230.
+        self.send(old)
+        self.assertFalse(self.scripts)
+        self.tap("Prepare T2 at 230 C")
+        self.tap("Finish")
+        self.assertEqual(self.hotend["target"], 230.)
+
+    def test_failed_home_never_moves_to_dock_or_heats(self):
+        self.homed_axes = ""
+        self.tap("T2")
+
+        def failed_home(script):
+            if script == "C5_HOME_FOR_PRINT":
+                self.scripts.append(script)
+            else:
+                self.run_script(script)
+
+        self.gcode.run_script_from_command.side_effect = failed_home
+        self.tap("Prepare T2 at 220 C")
+        self.assertEqual(self.scripts, ["C5_HOME_FOR_PRINT", "M400"])
+        self.button("Check again")
+
+    def test_finish_during_new_print_keeps_heater_target(self):
+        self.hotend.update(target=0., temperature=20., can_extrude=False)
+        self.tap("T2")
+        self.tap("Prepare T2 at 215 C")
+        self.active_print = True
+        self.tap("Finish")
+        self.assertEqual(self.hotend["target"], 215.)
